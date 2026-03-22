@@ -3,10 +3,12 @@ import sys
 file_dir = os.path.dirname(__file__)
 sys.path.append(file_dir)
 import numpy as np
-import tensorflow as tf
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
 from FunctionApproximator import FunctionApproximator
-from network.actor_critic_network import create_actor_nn, create_critic_nn
-from network.operations import update_target_nn_assign, update_target_nn_move
+from network.actor_critic_network import ActorNetwork, CriticNetwork, soft_update, hard_update
 from Agent import Agent
 
 
@@ -15,94 +17,115 @@ class DDPG(FunctionApproximator):
         # NOTE the first assignment
         super(DDPG, self).__init__(params)
         # use the same setting as used in the paper
-        self.actor_lc = params['alpha']
-        self.critic_lc = params['critic_factor'] * params['alpha']
-
-        self.create_critic = create_critic_nn
+        self.actor_lr = params['alpha']
+        self.critic_lr = params['critic_factor'] * params['alpha']
+        self.use_tanh = self.usetanh == 1
+        
+        # Set device
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         if 'NoTarget' in self.agent_name:
             self.computeQtargets = self.computeQtargets_wotar
         else:
             self.computeQtargets = self.computeQtargets_wtar
 
-        with self.g.as_default():
-            # create critic NN and target critic NN
-            self.actor_input, self.actor_output, self.actor_vars \
-                = create_actor_nn('actor', self.stateDim, self.actionDim, self.actionBound, self.n_h1, self.n_h2,
-                                  self.usetanh)
-            self.target_actor_input, self.target_actor_output, self.target_actor_vars \
-                = create_actor_nn('target_actor', self.stateDim, self.actionDim, self.actionBound, self.n_h1,
-                                  self.n_h2, self.usetanh)
-            self.critic_input_s, self.critic_input_a, self.critic_output, self.critic_vars \
-                = self.create_critic('critic', self.stateDim, 1, self.actor_output, self.n_h1, self.n_h2, self.usetanh)
-            self.target_critic_input_s, self.target_critic_input_a, self.target_critic_output, self.target_critic_vars \
-            = self.create_critic('target_critic', self.stateDim, 1, self.target_actor_output, self.n_h1, self.n_h2, self.usetanh)
-            # create ops to update critic and actor
-            self.critic_value_holders, self.critic_update = self.update_critic_ops(self.critic_lc)
-            self.actor_update = self.update_actor_ops(self.actor_lc)
-            # init target NN the same variable values
-            self.tar_tvars = self.target_actor_vars + self.target_critic_vars
-            self.tvars = self.actor_vars + self.critic_vars
+        # Create actor networks
+        self.actor = ActorNetwork(self.stateDim, self.actionDim, self.actionBound, 
+                                  self.n_h1, self.n_h2, self.use_tanh).to(self.device)
+        self.target_actor = ActorNetwork(self.stateDim, self.actionDim, self.actionBound, 
+                                         self.n_h1, self.n_h2, self.use_tanh).to(self.device)
+        
+        # Create critic networks
+        self.critic = CriticNetwork(self.stateDim, 1, self.actionDim, 
+                                    self.n_h1, self.n_h2, self.use_tanh).to(self.device)
+        self.target_critic = CriticNetwork(self.stateDim, 1, self.actionDim, 
+                                           self.n_h1, self.n_h2, self.use_tanh).to(self.device)
+        
+        # Initialize target networks with same weights
+        hard_update(self.target_actor, self.actor)
+        hard_update(self.target_critic, self.critic)
+        
+        # Optimizers
+        self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=self.actor_lr)
+        self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=self.critic_lr)
 
-            self.target_params_init = update_target_nn_assign(self.tar_tvars, self.tvars)
-            self.target_params_update = update_target_nn_move(self.tar_tvars, self.tvars, self.tau)
-
-            self.gradvars = tf.gradients(self.critic_output, self.critic_vars)[0]
-
-            # init session
-            self.sess = tf.Session()
-            self.sess.run(tf.global_variables_initializer())
-            self.sess.run(self.target_params_init)
-            '''init saver'''
-            self.saver = tf.train.Saver()
-
-    def update_actor_ops(self, lr):
-        with self.g.as_default():
-            critic_output_mean = -tf.reduce_mean(self.critic_output)
-            actor_grads = tf.gradients(critic_output_mean, self.actor_vars)
-            actor_grads_feed = zip(actor_grads, self.actor_vars)
-            actor_update = tf.train.AdamOptimizer(lr, name='actor_opt').apply_gradients(actor_grads_feed)
-        return actor_update
-
-    def update_critic_ops(self, lr):
-        with self.g.as_default():
-            critic_value_holders = tf.placeholder(tf.float32, [None], name='q_holders')
-            critic_loss = tf.reduce_mean(tf.square(critic_value_holders - tf.squeeze(self.critic_output)))
-            critic_update_grads = tf.gradients(critic_loss, self.critic_vars)
-            critic_grads_feed = zip(critic_update_grads, self.critic_vars)
-            critic_update = tf.train.AdamOptimizer(lr, name='critic_opt').apply_gradients(critic_grads_feed)
-        return critic_value_holders, critic_update
-
-    '''return an action to take for each state, NOTE this action is in [0, 1]'''
     def take_action(self, state):
-        # print state.shape
-        action = self.sess.run(self.actor_output,
-                               {self.actor_input: np.expand_dims(state, 0)})
-        return action[0]
+        """Return an action to take for each state"""
+        with torch.no_grad():
+            state_tensor = torch.FloatTensor(state).unsqueeze(0).to(self.device)
+            action = self.actor(state_tensor)
+        return action.cpu().numpy()[0]
 
     def computeQtargets_wtar(self, state_tp, reward, gamma):
-        qvalues = self.sess.run(self.target_critic_output,
-                                {self.target_critic_input_s: state_tp, self.target_actor_input: state_tp})
-        qtargets = reward + gamma * np.squeeze(qvalues)
+        """Compute Q-targets with target networks"""
+        with torch.no_grad():
+            state_tensor = torch.FloatTensor(state_tp).to(self.device)
+            target_actions = self.target_actor(state_tensor)
+            qvalues = self.target_critic(state_tensor, target_actions)
+        qtargets = reward + gamma * qvalues.squeeze().cpu().numpy()
         return qtargets
 
     def computeQtargets_wotar(self, state_tp, reward, gamma):
-        qvalues = self.sess.run(self.critic_output,
-                                {self.critic_input_s: state_tp, self.actor_input: state_tp})
-        qtargets = reward + gamma * np.squeeze(qvalues)
+        """Compute Q-targets without target networks"""
+        with torch.no_grad():
+            state_tensor = torch.FloatTensor(state_tp).to(self.device)
+            actions = self.actor(state_tensor)
+            qvalues = self.critic(state_tensor, actions)
+        qtargets = reward + gamma * qvalues.squeeze().cpu().numpy()
         return qtargets
 
     def train(self, state, action, state_tp, reward, gamma):
-        qtargets = self.computeQtargets(state_tp, reward/self.reward_scale, gamma)
+        qtargets = self.computeQtargets(state_tp, reward / self.reward_scale, gamma)
+        
         if len(action.shape) < 2:
             action = action.reshape((-1, self.actionDim))
-        self.sess.run(self.critic_update, feed_dict={self.critic_input_s: state, self.critic_input_a: action,
-                                                     self.critic_value_holders: qtargets})
-        self.sess.run(self.actor_update,
-                      feed_dict={self.actor_input: state, self.critic_input_s: state})
+        
+        # Convert to tensors
+        state_tensor = torch.FloatTensor(state).to(self.device)
+        action_tensor = torch.FloatTensor(action).to(self.device)
+        qtargets_tensor = torch.FloatTensor(qtargets).to(self.device)
+        
+        # Update critic
+        self.critic_optimizer.zero_grad()
+        q_values = self.critic(state_tensor, action_tensor)
+        critic_loss = F.mse_loss(q_values.squeeze(), qtargets_tensor)
+        critic_loss.backward()
+        self.critic_optimizer.step()
+        
+        # Update actor
+        self.actor_optimizer.zero_grad()
+        actor_actions = self.actor(state_tensor)
+        actor_loss = -self.critic(state_tensor, actor_actions).mean()
+        actor_loss.backward()
+        self.actor_optimizer.step()
+        
+        # Soft update target networks
         if 'NoTarget' not in self.agent_name:
-            self.sess.run(self.target_params_update)
+            soft_update(self.target_actor, self.actor, self.tau)
+            soft_update(self.target_critic, self.critic, self.tau)
+        
         return None
+    
+    def save_model(self, path):
+        """Save model weights"""
+        torch.save({
+            'actor': self.actor.state_dict(),
+            'critic': self.critic.state_dict(),
+            'target_actor': self.target_actor.state_dict(),
+            'target_critic': self.target_critic.state_dict(),
+            'actor_optimizer': self.actor_optimizer.state_dict(),
+            'critic_optimizer': self.critic_optimizer.state_dict(),
+        }, path)
+    
+    def load_model(self, path):
+        """Load model weights"""
+        checkpoint = torch.load(path)
+        self.actor.load_state_dict(checkpoint['actor'])
+        self.critic.load_state_dict(checkpoint['critic'])
+        self.target_actor.load_state_dict(checkpoint['target_actor'])
+        self.target_critic.load_state_dict(checkpoint['target_critic'])
+        self.actor_optimizer.load_state_dict(checkpoint['actor_optimizer'])
+        self.critic_optimizer.load_state_dict(checkpoint['critic_optimizer'])
 
 
 class DDPGAgent(Agent):

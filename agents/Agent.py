@@ -61,7 +61,7 @@ default_params = {'trainFrequency': 1, 'targetUpdateFrequency': 1000,
                   'use_extreme_init': True, 'temperature': 1.0}
 
 
-''' sparseacttype: act_func_sparse = [tf.nn.tanh, None, tf.nn.relu] '''
+''' sparseacttype: act_func_sparse = [torch.nn.Tanh, None, torch.nn.ReLU] '''
 
 def merge(params):
     for key in default_params:

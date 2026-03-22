@@ -11,10 +11,24 @@ except ImportError:
 
 from terminations import choose_model
 
+# Try to import gymnasium first, fall back to gym
+try:
+    import gymnasium as gym
+    NEW_GYM_API = True
+    print("Using gymnasium (new API)")
+except ImportError:
+    import gym
+    # Check if it's a new version of gym with the new API
+    try:
+        NEW_GYM_API = hasattr(gym, 'version') and int(gym.__version__.split('.')[1]) >= 26
+    except:
+        NEW_GYM_API = False
+    print(f"Using gym (NEW_GYM_API={NEW_GYM_API})")
+
+
 #This file provide environments to interact with, consider actions as continuous, need to rewrite otherwise
 class Environment(object):
     def __init__(self, env_params):
-        import gym
         try:
             import highway_env
             # parking-v0 is a continuous control task
@@ -23,8 +37,14 @@ class Environment(object):
         self.name = env_params['name']
         makename = self.name if not self.name.startswith('Disc') else self.name.replace('Disc', '')
         self.instance = gym.make(makename)
-        self.instance.seed(env_params['seed'])
-        #self.instance.seed = env_params['seed']
+        
+        # Handle seeding for different gym versions
+        try:
+            self.instance.reset(seed=env_params['seed'])
+        except TypeError:
+            # Old gym API
+            self.instance.seed(env_params['seed'])
+            
         random.seed(env_params['seed'])
         np.random.seed(env_params['seed'])
         # maximum number of steps allowed for each episode
@@ -65,7 +85,13 @@ class Environment(object):
         
     # Reset the environment for a new episode. return the initial state
     def reset(self):
-        state = self.instance.reset()
+        result = self.instance.reset()
+        # Handle new gym API that returns (observation, info)
+        if isinstance(result, tuple):
+            state = result[0]
+        else:
+            state = result
+            
         if self.stateBounded:
             # normalize to [-1,1]
             scaled_state = (state - self.stateMin)/self.stateRange
@@ -76,7 +102,16 @@ class Environment(object):
         if np.random.uniform(0., 1.) < self.actNoise:
             action = np.random.randint(self.actionDim) if self.actionBound is None \
                 else np.random.uniform(-self.actionBound, self.actionBound, self.actionDim)
-        state, reward, done, info = self.instance.step(action)
+        
+        result = self.instance.step(action)
+        
+        # Handle new gym API that returns (obs, reward, terminated, truncated, info)
+        if len(result) == 5:
+            state, reward, terminated, truncated, info = result
+            done = terminated or truncated
+        else:
+            state, reward, done, info = result
+            
         reward = reward + np.random.normal(0.0, self.reward_noise_sigma)
         if self.stateBounded:
             scaled_state = (state - self.stateMin)/self.stateRange
@@ -129,7 +164,13 @@ class Environment(object):
 class HighwayEnvironment(Environment):
     def __init__(self, env_params):
         super(HighwayEnvironment, self).__init__(env_params)
-        self.stateDim = self.instance.reset().reshape(-1).shape[0]
+        result = self.instance.reset()
+        # Handle new gym API
+        if isinstance(result, tuple):
+            obs = result[0]
+        else:
+            obs = result
+        self.stateDim = obs.reshape(-1).shape[0]
         print(' the state dim is :: ========================= ', self.stateDim)
 
         self.stateRange = self.getStateRange().reshape(-1)
@@ -143,9 +184,20 @@ class HighwayEnvironment(Environment):
         self.statelow = self.instance.observation_space.low.reshape(-1)
 
     def step(self, a):
-        obs, reward, done, info = self.instance.step(a)
+        result = self.instance.step(a)
+        # Handle new gym API
+        if len(result) == 5:
+            obs, reward, terminated, truncated, info = result
+            done = terminated or truncated
+        else:
+            obs, reward, done, info = result
         return obs.reshape(-1), reward, done, info
 
     def reset(self):
-        obs = self.instance.reset()
+        result = self.instance.reset()
+        # Handle new gym API
+        if isinstance(result, tuple):
+            obs = result[0]
+        else:
+            obs = result
         return obs.reshape(-1)

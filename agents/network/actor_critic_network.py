@@ -1,120 +1,176 @@
-import tensorflow as tf
-
-''' continuous control version, create_actor_nn and create_critic_nn are for DDPG '''
-def create_actor_nn(scopename, n_input, n_output, bound, n_hidden1=400, n_hidden2=300, usetanh=0):
-    with tf.variable_scope(scopename):
-        hidden_type = tf.nn.relu
-        if usetanh == 1:
-            hidden_type = tf.nn.tanh
-        actor_input = tf.placeholder(tf.float32, [None, n_input])
-        # normalizedactorinput = slim.batch_norm(actor_input, is_training = self.is_training)
-        #hidden1 = tf.contrib.layers.fully_connected(actor_input, n_hidden1, activation_fn=tf.nn.relu)
-        #hidden2 = tf.contrib.layers.fully_connected(hidden1, n_hidden2, activation_fn=tf.nn.relu)
-        hidden1 = tf.layers.dense(actor_input, n_hidden1, activation=hidden_type)
-        hidden2 = tf.layers.dense(hidden1, n_hidden2, activation=hidden_type)
-        w_init = tf.random_uniform_initializer(minval=-0.003, maxval=0.003)
-        #action = bound*tf.contrib.layers.fully_connected(hidden2, n_output, activation_fn=tf.nn.tanh,
-        #                              weights_initializer=w_init)
-        action = bound * tf.layers.dense(hidden2, n_output, activation=tf.nn.tanh,
-                                                           kernel_initializer=w_init)
-        tvars = tf.get_collection(tf.GraphKeys.TRAINABLE_VARIABLES, scope=scopename)
-    return actor_input, action, tvars
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
 
 
-def create_critic_nn(*args):
-    scopename, n_input, n_output, actor_output, n_hidden1, n_hidden2, usetanh = args
-    with tf.variable_scope(scopename):
-        hidden_type = tf.nn.relu
-        if usetanh == 1:
-            hidden_type = tf.nn.tanh
-        state_input = tf.placeholder(tf.float32, [None, n_input])
-        state_hidden1 = tf.layers.dense(state_input, n_hidden1, activation=hidden_type)
-        #print('tanh hidden is used for critic ')
-        # action directly go to second hidden layer
-        action_input = actor_output
-        hidden1 = tf.concat([state_hidden1, action_input], axis=1)
-        hidden2 = tf.layers.dense(hidden1, n_hidden2, activation=hidden_type)
-        w_init = tf.random_uniform_initializer(minval=-0.003, maxval=0.003)
-        #value = tf.contrib.layers.fully_connected(state_action_hidden2, n_output, activation_fn=None, weights_initializer=w_init)
-        value = tf.layers.dense(hidden2, n_output, activation=None, kernel_initializer=w_init)
-        tvars = tf.get_collection(tf.GraphKeys.TRAINABLE_VARIABLES, scope=scopename)
-    return state_input, action_input, value, tvars
+class ActorNetwork(nn.Module):
+    """Actor network for DDPG - outputs continuous actions"""
+    def __init__(self, n_input, n_output, bound, n_hidden1=400, n_hidden2=300, use_tanh=False):
+        super(ActorNetwork, self).__init__()
+        self.bound = bound
+        self.activation = nn.Tanh() if use_tanh else nn.ReLU()
+        
+        self.fc1 = nn.Linear(n_input, n_hidden1)
+        self.fc2 = nn.Linear(n_hidden1, n_hidden2)
+        self.fc3 = nn.Linear(n_hidden2, n_output)
+        
+        # Initialize output layer with small weights
+        nn.init.uniform_(self.fc3.weight, -0.003, 0.003)
+        nn.init.uniform_(self.fc3.bias, -0.003, 0.003)
+    
+    def forward(self, x):
+        x = self.activation(self.fc1(x))
+        x = self.activation(self.fc2(x))
+        action = self.bound * torch.tanh(self.fc3(x))
+        return action
 
 
-def create_critic_nn_sparsebyreg(*args):
-    scopename, n_input, n_output, actor_output, n_hidden1, n_hidden2, usetanh, regtype = args
-    with tf.variable_scope(scopename):
-        hidden_type = tf.nn.relu
-        if usetanh == 1:
-            hidden_type = tf.nn.tanh
-        state_input = tf.placeholder(tf.float32, [None, n_input])
-        state_hidden1 = tf.layers.dense(state_input, n_hidden1, activation=hidden_type)
-        # action directly go to second hidden layer
-        action_input = actor_output
-        hidden1 = tf.concat([state_hidden1, action_input], axis=1)
-        hidden2 = tf.layers.dense(hidden1, n_hidden2, activation=hidden_type)
+class CriticNetwork(nn.Module):
+    """Critic network for DDPG - estimates Q(s,a)"""
+    def __init__(self, n_input, n_output, action_dim, n_hidden1=400, n_hidden2=300, use_tanh=False):
+        super(CriticNetwork, self).__init__()
+        self.activation = nn.Tanh() if use_tanh else nn.ReLU()
+        
+        # State goes through first layer
+        self.fc1 = nn.Linear(n_input, n_hidden1)
+        # Action is concatenated with state hidden, then goes to second layer
+        self.fc2 = nn.Linear(n_hidden1 + action_dim, n_hidden2)
+        self.fc3 = nn.Linear(n_hidden2, n_output)
+        
+        # Initialize output layer with small weights
+        nn.init.uniform_(self.fc3.weight, -0.003, 0.003)
+        nn.init.uniform_(self.fc3.bias, -0.003, 0.003)
+    
+    def forward(self, state, action):
+        state_hidden1 = self.activation(self.fc1(state))
+        # Concatenate state hidden with action
+        hidden1 = torch.cat([state_hidden1, action], dim=1)
+        hidden2 = self.activation(self.fc2(hidden1))
+        value = self.fc3(hidden2)
+        return value
 
-        if regtype == 1:
-            philoss = tf.reduce_mean(tf.reduce_sum(tf.abs(hidden2), axis=1))
+
+class CriticNetworkSparseByReg(nn.Module):
+    """Critic network with sparsity regularization"""
+    def __init__(self, n_input, n_output, action_dim, n_hidden1=400, n_hidden2=300, use_tanh=False, regtype=1):
+        super(CriticNetworkSparseByReg, self).__init__()
+        self.activation = nn.Tanh() if use_tanh else nn.ReLU()
+        self.regtype = regtype
+        
+        self.fc1 = nn.Linear(n_input, n_hidden1)
+        self.fc2 = nn.Linear(n_hidden1 + action_dim, n_hidden2)
+        self.fc3 = nn.Linear(n_hidden2, n_output)
+        
+        nn.init.uniform_(self.fc3.weight, -0.003, 0.003)
+        nn.init.uniform_(self.fc3.bias, -0.003, 0.003)
+    
+    def forward(self, state, action):
+        state_hidden1 = self.activation(self.fc1(state))
+        hidden1 = torch.cat([state_hidden1, action], dim=1)
+        hidden2 = self.activation(self.fc2(hidden1))
+        value = self.fc3(hidden2)
+        
+        # Compute phi loss for regularization
+        if self.regtype == 1:
+            phi_loss = torch.mean(torch.sum(torch.abs(hidden2), dim=1))
         else:
-            philoss = tf.reduce_mean(tf.reduce_sum(tf.square(hidden2), axis=1))
-
-        w_init = tf.random_uniform_initializer(minval=-0.003, maxval=0.003)
-        value = tf.layers.dense(hidden2, n_output, activation=None, kernel_initializer=w_init)
-        tvars = tf.get_collection(tf.GraphKeys.TRAINABLE_VARIABLES, scope=scopename)
-    return state_input, action_input, value, philoss, hidden2, tvars
+            phi_loss = torch.mean(torch.sum(hidden2 ** 2, dim=1))
+        
+        return value, phi_loss, hidden2
 
 
-def create_critic_fta_nn_vanilla(*args):
-    scopename, n_input, n_output, actor_output, n_hidden1, n_hidden2, usetanh, SparseActFunc = args
-    hidden_type = tf.nn.relu
-    if usetanh == 1:
-        hidden_type = tf.nn.tanh
-    with tf.variable_scope(scopename):
-        state_input = tf.placeholder(tf.float32, [None, n_input])
-        action_input = actor_output
-
-        hidden1 = tf.layers.dense(state_input, n_hidden1, activation=hidden_type)
-        # SparseActFunc.set_extra_act_strength(hidden1, n_hidden2)
-        sparse_phi = tf.layers.dense(tf.concat([hidden1, action_input], axis=1),
-                                     n_hidden2, activation=SparseActFunc.func)
-
-        w_init = tf.random_uniform_initializer(minval=-0.003, maxval=0.003)
-        value = tf.layers.dense(sparse_phi, n_output, activation=None, kernel_initializer=w_init)
-        tvars = tf.get_collection(tf.GraphKeys.TRAINABLE_VARIABLES, scope=scopename)
-    return state_input, action_input, value, sparse_phi, tvars
-
-
-def create_actor_fta_nn(*args):
-    scopename, n_input, n_output, bound, n_hidden1, n_hidden2, usetanh, SparseActFunc = args
-    hidden_type = tf.nn.relu
-    if usetanh == 1:
-        hidden_type = tf.nn.tanh
-    with tf.variable_scope(scopename):
-        actor_input = tf.placeholder(tf.float32, [None, n_input])
-
-        hidden1 = tf.layers.dense(actor_input, n_hidden1, activation=hidden_type)
-        # SparseActFunc.set_extra_act_strength(hidden1, n_hidden2)
-        sparse_phi = tf.layers.dense(hidden1, n_hidden2, activation=SparseActFunc.func)
-
-        w_init = tf.random_uniform_initializer(minval=-0.003, maxval=0.003)
-        action = bound * tf.layers.dense(sparse_phi, n_output, activation=tf.nn.tanh, kernel_initializer=w_init)
-        tvars = tf.get_collection(tf.GraphKeys.TRAINABLE_VARIABLES, scope=scopename)
-    return actor_input, action, sparse_phi, tvars
+class CriticFTANetwork(nn.Module):
+    """Critic network with FTA (Fuzzy Tile Activation)"""
+    def __init__(self, n_input, n_output, action_dim, n_hidden1=400, n_hidden2=300, use_tanh=False, sparse_act_func=None):
+        super(CriticFTANetwork, self).__init__()
+        self.activation = nn.Tanh() if use_tanh else nn.ReLU()
+        self.sparse_act_func = sparse_act_func
+        
+        self.fc1 = nn.Linear(n_input, n_hidden1)
+        self.fc2 = nn.Linear(n_hidden1 + action_dim, n_hidden2)
+        self.fc3 = nn.Linear(n_hidden2, n_output)
+        
+        nn.init.uniform_(self.fc3.weight, -0.003, 0.003)
+        nn.init.uniform_(self.fc3.bias, -0.003, 0.003)
+    
+    def forward(self, state, action):
+        hidden1 = self.activation(self.fc1(state))
+        concat_input = torch.cat([hidden1, action], dim=1)
+        if self.sparse_act_func is not None:
+            sparse_phi = self.sparse_act_func(self.fc2(concat_input))
+        else:
+            sparse_phi = self.activation(self.fc2(concat_input))
+        value = self.fc3(sparse_phi)
+        return value, sparse_phi
 
 
-def get_hidden_concat(state_input, action_input, n_hidden1, n_hidden2, hidden_type):
-    state_hidden1 = tf.layers.dense(state_input, n_hidden1, activation=hidden_type)
-    # action directly go to second hidden layer
-    state_action_input = tf.concat([state_hidden1, action_input], axis=1)
-    hidden2 = tf.layers.dense(state_action_input, n_hidden2, activation=hidden_type)
-    return hidden2
+class ActorFTANetwork(nn.Module):
+    """Actor network with FTA (Fuzzy Tile Activation)"""
+    def __init__(self, n_input, n_output, bound, n_hidden1=400, n_hidden2=300, use_tanh=False, sparse_act_func=None):
+        super(ActorFTANetwork, self).__init__()
+        self.bound = bound
+        self.activation = nn.Tanh() if use_tanh else nn.ReLU()
+        self.sparse_act_func = sparse_act_func
+        
+        self.fc1 = nn.Linear(n_input, n_hidden1)
+        self.fc2 = nn.Linear(n_hidden1, n_hidden2)
+        self.fc3 = nn.Linear(n_hidden2, n_output)
+        
+        nn.init.uniform_(self.fc3.weight, -0.003, 0.003)
+        nn.init.uniform_(self.fc3.bias, -0.003, 0.003)
+    
+    def forward(self, x):
+        hidden1 = self.activation(self.fc1(x))
+        if self.sparse_act_func is not None:
+            sparse_phi = self.sparse_act_func(self.fc2(hidden1))
+        else:
+            sparse_phi = self.activation(self.fc2(hidden1))
+        action = self.bound * torch.tanh(self.fc3(sparse_phi))
+        return action, sparse_phi
 
 
-def get_hidden_dot(state_input, action_input, n_hidden1, n_hidden2, hidden_type):
-    state_hidden1 = tf.layers.dense(state_input, n_hidden1, activation=hidden_type)
-    action_hidden1 = tf.layers.dense(action_input, n_hidden1, activation=hidden_type)
-    # action directly go to second hidden layer
-    state_action_input = state_hidden1 * action_hidden1
-    hidden2 = tf.layers.dense(state_action_input, n_hidden2, activation=hidden_type)
-    return hidden2
+# Factory functions to create networks
+def create_actor_nn(n_input, n_output, bound, n_hidden1=400, n_hidden2=300, use_tanh=False, device='cpu'):
+    """Create an actor network"""
+    network = ActorNetwork(n_input, n_output, bound, n_hidden1, n_hidden2, use_tanh).to(device)
+    return network
+
+
+def create_critic_nn(n_input, n_output, action_dim, n_hidden1=400, n_hidden2=300, use_tanh=False, device='cpu'):
+    """Create a critic network"""
+    network = CriticNetwork(n_input, n_output, action_dim, n_hidden1, n_hidden2, use_tanh).to(device)
+    return network
+
+
+def create_critic_nn_sparsebyreg(n_input, n_output, action_dim, n_hidden1=400, n_hidden2=300, 
+                                  use_tanh=False, regtype=1, device='cpu'):
+    """Create a critic network with sparsity regularization"""
+    network = CriticNetworkSparseByReg(n_input, n_output, action_dim, n_hidden1, n_hidden2, use_tanh, regtype).to(device)
+    return network
+
+
+def create_critic_fta_nn_vanilla(n_input, n_output, action_dim, n_hidden1=400, n_hidden2=300, 
+                                  use_tanh=False, sparse_act_func=None, device='cpu'):
+    """Create a critic network with FTA activation"""
+    network = CriticFTANetwork(n_input, n_output, action_dim, n_hidden1, n_hidden2, use_tanh, sparse_act_func).to(device)
+    return network
+
+
+def create_actor_fta_nn(n_input, n_output, bound, n_hidden1=400, n_hidden2=300, 
+                        use_tanh=False, sparse_act_func=None, device='cpu'):
+    """Create an actor network with FTA activation"""
+    network = ActorFTANetwork(n_input, n_output, bound, n_hidden1, n_hidden2, use_tanh, sparse_act_func).to(device)
+    return network
+
+
+def soft_update(target, source, tau):
+    """Soft update target network parameters: target = tau*source + (1-tau)*target"""
+    for target_param, source_param in zip(target.parameters(), source.parameters()):
+        target_param.data.copy_(tau * source_param.data + (1.0 - tau) * target_param.data)
+
+
+def hard_update(target, source):
+    """Hard update target network parameters: target = source"""
+    for target_param, source_param in zip(target.parameters(), source.parameters()):
+        target_param.data.copy_(source_param.data)

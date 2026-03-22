@@ -1,13 +1,15 @@
-import tensorflow as tf
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
 import numpy as np
 import os
 import sys
 file_dir = os.path.dirname(__file__)
 sys.path.append(file_dir)
 from FunctionApproximator import FunctionApproximator
-from network.dqn_network import create_qnn
-from network.operations import compute_q_acted, update_target_nn_assign,\
-    update_critic_ops, listshape2vec
+from network.dqn_network import QNetwork, create_qnn
+from network.operations import compute_q_acted, soft_update, hard_update
 from Agent import Agent
 from sparseutils import get_grad_interferences
 
@@ -16,10 +18,11 @@ class DQN(FunctionApproximator):
     def __init__(self, params):
         super(DQN, self).__init__(params)
 
-        self.create_qnn = create_qnn
-
-        self.unittype = tf.nn.tanh if self.usetanh == 1 else tf.nn.relu
+        self.use_tanh = self.usetanh == 1
         self.statescale = params['statescale']
+        
+        # Set device
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         if 'NoTarget' in self.agent_name:
             self.update_target_frequency = 1
@@ -27,58 +30,67 @@ class DQN(FunctionApproximator):
         else:
             self.compute_Qtarget = self.compute_Qtarget_wtar
 
-        with self.g.as_default():
-            '''used for batch normalization'''
-            self.action_input = tf.placeholder('int64', [None])
-            self.state_input, self.q_values, self.max_q_value, self.best_act, self.tvars = \
-                self.create_qnn("qnn", self.dtype, self.stateDim, self.actionDim, self.n_h1, self.n_h2, self.unittype)
-            self.tar_state_input, self.tar_q_values, self.tar_max_q_value, self.tar_best_act, self.tar_tvars \
-                = self.create_qnn("target_qnn", self.dtype, self.stateDim, self.actionDim, self.n_h1, self.n_h2, self.unittype)
-
-            self.sa_value, self.tar_sa_value \
-                = compute_q_acted("sa_values", self.action_input, self.actionDim, self.q_values, self.tar_q_values)
-            # define loss operation
-            self.qtarget_input, self.params_update = update_critic_ops(self.sa_value, self.learning_rate)
-            # define optimization
-            self.target_params_update = update_target_nn_assign(self.tar_tvars, self.tvars)
-            # grad
-            self.gradvars = tf.gradients(self.max_q_value, self.tvars)[0]
-
-            self.gradvars_list = \
-                tf.gradients(tf.reduce_mean(tf.square(self.qtarget_input - tf.squeeze(self.sa_value))), self.tvars)
-            self.flattened_gradvec = listshape2vec(self.gradvars_list)
-            self.flattened_hidden2vec = tf.reshape(self.gradvars_list[2], [-1])
-            # initialize network
-            self.sess.run(tf.global_variables_initializer())
-            self.sess.run(self.target_params_update)
-            self.saver = tf.train.Saver()
-            #for tvar in self.tvars:
-            #    print(self.sess.run(tvar))
+        # Create Q-network and target Q-network
+        self.q_network = create_qnn(self.stateDim, self.actionDim, self.n_h1, self.n_h2, 
+                                    self.use_tanh, self.device)
+        self.target_q_network = create_qnn(self.stateDim, self.actionDim, self.n_h1, self.n_h2, 
+                                           self.use_tanh, self.device)
+        
+        # Copy weights to target network
+        hard_update(self.target_q_network, self.q_network)
+        
+        # Optimizer
+        self.optimizer = optim.Adam(self.q_network.parameters(), lr=self.learning_rate)
 
     def compute_Qtarget_wtar(self, sp, r, gamma):
-        max_q = self.sess.run(self.tar_max_q_value, feed_dict={self.tar_state_input: sp})
+        """Compute Q-target with target network"""
+        with torch.no_grad():
+            sp_tensor = torch.FloatTensor(sp).to(self.device)
+            q_values = self.target_q_network(sp_tensor)
+            max_q = torch.max(q_values, dim=1)[0].cpu().numpy()
         qtarget = r + gamma * max_q
         return qtarget
 
     def compute_Qtarget_wotar(self, sp, r, gamma):
-        max_q = self.sess.run(self.max_q_value, feed_dict={self.state_input: sp})
+        """Compute Q-target without target network"""
+        with torch.no_grad():
+            sp_tensor = torch.FloatTensor(sp).to(self.device)
+            q_values = self.q_network(sp_tensor)
+            max_q = torch.max(q_values, dim=1)[0].cpu().numpy()
         qtarget = r + gamma * max_q
         return qtarget
 
     def take_action(self, state):
         if len(state.shape) < 2 or (self.use_atari_nn and len(state.shape) < 4):
             state = state[None, :]
-        act = self.sess.run(self.best_act, feed_dict={self.state_input: state/self.statescale})
+        with torch.no_grad():
+            state_tensor = torch.FloatTensor(state / self.statescale).to(self.device)
+            q_values = self.q_network(state_tensor)
+            act = torch.argmax(q_values, dim=1).cpu().numpy()
         return act[0]
 
     def train(self, s, a, sp, r, gamma):
-        qtarget = self.compute_Qtarget(sp/self.statescale, r/self.reward_scale, gamma)
-        self.sess.run(self.params_update,
-                      feed_dict={self.state_input: s/self.statescale,
-                                 self.qtarget_input: qtarget,
-                                 self.action_input: a})
+        qtarget = self.compute_Qtarget(sp / self.statescale, r / self.reward_scale, gamma)
+        
+        # Convert to tensors
+        s_tensor = torch.FloatTensor(s / self.statescale).to(self.device)
+        a_tensor = torch.LongTensor(a).to(self.device)
+        qtarget_tensor = torch.FloatTensor(qtarget).to(self.device)
+        
+        # Forward pass
+        q_values = self.q_network(s_tensor)
+        q_acted = compute_q_acted(q_values, a_tensor, self.actionDim)
+        
+        # Compute loss and backprop
+        loss = F.mse_loss(q_acted, qtarget_tensor)
+        
+        self.optimizer.zero_grad()
+        loss.backward()
+        self.optimizer.step()
+        
+        # Update target network
         if self.update_count % self.update_target_frequency == 0 and 'NoTarget' not in self.agent_name:
-            self.sess.run(self.target_params_update)
+            hard_update(self.target_q_network, self.q_network)
         self.update_count += 1
 
     def get_params_grad_interference(self, replaybuffer, batchSize):
@@ -86,13 +98,31 @@ class DQN(FunctionApproximator):
         vecs_all = []
         vecs_2nd = []
         qtarget = self.compute_Qtarget(sp / self.statescale, r / self.reward_scale, g)
+        
         for i in range(s.shape[0]):
-            vec_all, vec_2nd = self.sess.run([self.flattened_gradvec, self.flattened_hidden2vec],
-                                feed_dict={self.state_input: s[[i], :] / self.statescale,
-                                           self.qtarget_input: qtarget[[i]],
-                                           self.action_input: a[[i]]})
+            s_tensor = torch.FloatTensor(s[[i], :] / self.statescale).to(self.device)
+            a_tensor = torch.LongTensor(a[[i]]).to(self.device)
+            qtarget_tensor = torch.FloatTensor(qtarget[[i]]).to(self.device)
+            
+            self.optimizer.zero_grad()
+            q_values = self.q_network(s_tensor)
+            q_acted = compute_q_acted(q_values, a_tensor, self.actionDim)
+            loss = F.mse_loss(q_acted, qtarget_tensor)
+            loss.backward()
+            
+            # Get flattened gradients
+            grads = []
+            for param in self.q_network.parameters():
+                if param.grad is not None:
+                    grads.append(param.grad.view(-1).cpu().numpy())
+            vec_all = np.concatenate(grads)
+            
+            # Get 2nd layer gradients (fc2)
+            vec_2nd = self.q_network.fc2.weight.grad.view(-1).cpu().numpy()
+            
             vecs_all.append(vec_all)
             vecs_2nd.append(vec_2nd)
+            
         vecs_all = np.vstack(vecs_all)
         vecs_2nd = np.vstack(vecs_2nd)
         print('the shape is ========================= ', vecs_2nd.shape, vecs_all.shape)
@@ -100,6 +130,21 @@ class DQN(FunctionApproximator):
         grad2ndparams_dict = get_grad_interferences(vecs_2nd, '2ndlayer')
         gradallparams_dict.update(grad2ndparams_dict)
         return gradallparams_dict
+    
+    def save_model(self, path):
+        """Save model weights"""
+        torch.save({
+            'q_network': self.q_network.state_dict(),
+            'target_q_network': self.target_q_network.state_dict(),
+            'optimizer': self.optimizer.state_dict(),
+        }, path)
+    
+    def load_model(self, path):
+        """Load model weights"""
+        checkpoint = torch.load(path)
+        self.q_network.load_state_dict(checkpoint['q_network'])
+        self.target_q_network.load_state_dict(checkpoint['target_q_network'])
+        self.optimizer.load_state_dict(checkpoint['optimizer'])
 
 
 class DQNAgent(Agent):
