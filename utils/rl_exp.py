@@ -87,6 +87,9 @@ def make_agent(agent_params):
     elif 'ModelDDPG' in agent_name:
         from agents.ModelDDPG import ModelDDPGAgent
         return ModelDDPGAgent(agent_params)
+    elif 'BSDQN' in agent_name:
+        from agents.BSDQN import BSDQNAgent
+        return BSDQNAgent(agent_params)
     else:
         print("agent not found!!!")
         exit(0)
