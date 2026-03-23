@@ -125,7 +125,7 @@ class DQN(FunctionApproximator):
             
         vecs_all = np.vstack(vecs_all)
         vecs_2nd = np.vstack(vecs_2nd)
-        print('the shape is ========================= ', vecs_2nd.shape, vecs_all.shape)
+            # print('the shape is ========================= ', vecs_2nd.shape, vecs_all.shape)
         gradallparams_dict = get_grad_interferences(vecs_all)
         grad2ndparams_dict = get_grad_interferences(vecs_2nd, '2ndlayer')
         gradallparams_dict.update(grad2ndparams_dict)
@@ -164,7 +164,7 @@ class DQNAgent(Agent):
                 = self.agent_function.get_params_grad_interference(self.replaybuffer, self.batchSize)
             for key in gradinfodict:
                 logger.logger_dict[key].append(gradinfodict[key])
-            print(' the overlap and instance are :: ==================== ', gradinfodict)
+            # print(' the overlap and instance are :: ==================== ', gradinfodict)
 
     def take_action(self, state):
         if np.random.uniform(0.0, 1.0) < self.epsilon or not self.start_learning:

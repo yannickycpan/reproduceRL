@@ -23,7 +23,7 @@
     },
   "MountainCar-v0":{
     "maxTotalSamples": 400000,
-      "EpisodeSamples": 2000,
+      "EpisodeSamples": 500,
     "stateBounded": false
     },
    "LunarLander-v2":{
@@ -31,18 +31,7 @@
       "EpisodeSamples": 0,
     "stateBounded": false
     },
-    "agent_names": ["NoTargetDQN","DQN"],
-    "NoTargetDQN":{
-    "sweeps": {
-      "epsilon": [0.1],
-	  "alpha":[0.0001],
-      "planningSteps": [1],
-      "gamma": [0.99],
-     "usetanh":[0], 
-      "n_h1":[64],
-      "n_h2":[64, 1280]
-    }
-    },
+    "agent_names": ["BSDQN"],
   "DQN":{
     "targetUpdateFrequency": 1000,
     "sweeps": {
@@ -54,5 +43,34 @@
       "n_h1":[64],
       "n_h2":[64, 1280]
     }
+    },
+  "BSDQN":{
+    "targetUpdateFrequency": 200,
+    "bs_h1": 64,
+    "bs_h2": 64,
+    "max_log_scale": 1.0,
+    "max_r_delta": 0.5,
+    "max_K_delta": 50.0,
+    "residual_scale": 1.0,
+    "sigma_min": 0.1,
+    "sigma_max": 3.0,
+    "max_horizon": 400,
+    "min_horizon": 200,
+    "K_min": -500.0,
+    "K_max": -100.0,
+    "action_H": 200,
+    "action_K": -200.0,
+    "u_loss_weight": 1.0,
+    "sweeps": {
+      "epsilon": [0.1],
+      "alpha": [0.001],
+      "planningSteps": [2],
+      "gamma": [0.99],
+      "usetanh": [0],
+      "n_h1": [64],
+      "n_h2": [64],
+      "u_train_mode": ["backprop"],
+      "action_mode": ["u_greedy"]
     }
+  }
 }
